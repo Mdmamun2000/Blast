@@ -1,6 +1,24 @@
 // BLAST receiver. Usage: ./receiver <port> <max_M> [loss_rate]
 // Runs forever and serves one transfer after another. Each file is stored under the
 // name given in FILE_HDR (written as <name>.part, renamed to <name> once complete).
+//
+// The receiver is a finite state machine. "+" = event, "-" = action.
+//
+//   state   | +FILE_HDR              | +DATA             | +IS_BLAST_OVER  | +DISCONNECT              | +LINGER_TIMEOUT | +other
+//   --------+------------------------+-------------------+-----------------+--------------------------+-----------------+--------
+//   IDLE    | -open file, -agree M,  | discard           | discard         | discard                  | -               | discard
+//           |  -send FILE_HDR_ACK    |                   |                 |                          |                 |
+//           |  -> ACTIVE             |                   |                 |                          |                 |
+//   ACTIVE  | duplicate (our ACK was | -store new recs   | -send REC_MISS  | -flush, -close, -rename, | -               | discard
+//           |  lost): -resend ACK    |  in B'            |  (missing list) |  -send DISCONNECT_ACK    |                 |
+//           |                        |                   |                 |  -> LINGER               |                 |
+//   LINGER  | new transfer: -release | discard           | -send REC_MISS  | -resend DISCONNECT_ACK   | -release        | discard
+//           |  old, then as in IDLE  |                   |  (sender missed |                          |  -> IDLE        |
+//           |                        |                   |  our reply)     |                          |                 |
+//
+// A FILE_HDR with an invalid record size is answered with a rejecting FILE_HDR_ACK in any state.
+// "other" = packets only a receiver sends (FILE_HDR_ACK, REC_MISS, DISCONNECT_ACK), malformed or
+// unknown packets.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,7 +138,7 @@ int main(int argc, char **argv) {
 
     uint8_t buf[MAX_PKT];
     for (;;) {
-        // linger over? -> forget the old transfer, get ready for a new one
+        // +LINGER_TIMEOUT in LINGER: -release the old transfer -> IDLE
         if (S.st == LINGER && now_sec() >= S.linger_until) {
             end_session();
             printf("linger over, ready for next transfer\n");
@@ -131,6 +149,7 @@ int main(int argc, char **argv) {
         ssize_t n = recvfrom(sock, buf, sizeof buf, 0, (struct sockaddr *)&from, &flen);
         if (n < 1) continue;                            // timeout or error: loop and re-check timer
 
+        // dispatch on the event (packet type); each case handles every state
         switch (buf[0]) {
         case PKT_FILE_HDR: {
             if (n != sizeof(struct file_hdr)) break;
@@ -140,11 +159,12 @@ int main(int argc, char **argv) {
             uint16_t rs = ntohs(h->record_size);
             uint32_t m = ntohl(h->blast_size);
             if (rs != 256 && rs != 512 && rs != 1024) {
-                ack.status = 1;
+                ack.status = 1;                                     // any state: reject
             } else if (S.st == ACTIVE) {
                 printf("duplicate FILE_HDR, re-sending ACK\n");     // our earlier ACK was lost
             } else {
-                if (S.st == LINGER) end_session();                  // previous transfer is finished
+                if (S.st == LINGER) end_session();                  // LINGER: release old transfer first
+                // IDLE: -open file, -agree M, -start writer -> ACTIVE
                 h->filename[MAX_NAME - 1] = '\0';
                 snprintf(S.name, sizeof S.name, "%s", basename(h->filename));  // no directories
                 snprintf(S.part, sizeof S.part, "%s.part", S.name);
@@ -173,7 +193,8 @@ int main(int argc, char **argv) {
             break;
         }
         case PKT_DATA: {
-            if (S.st != ACTIVE || n < (ssize_t)sizeof(struct data_hdr)) break;
+            if (S.st != ACTIVE) break;                          // IDLE, LINGER: discard (stray/stale)
+            if (n < (ssize_t)sizeof(struct data_hdr)) break;    // malformed: discard
             S.pkts++;
             int nseg = buf[1];
             size_t off = sizeof(struct data_hdr) + (size_t)nseg * sizeof(struct seg);
@@ -210,8 +231,10 @@ int main(int argc, char **argv) {
             break;
         }
         case PKT_IS_BLAST_OVER: {
-            // Also answered while lingering, so a retransmitted query still gets a REC_MISS.
-            if (S.st == IDLE || n != sizeof(struct is_blast_over)) break;
+            // ACTIVE, LINGER: -send REC_MISS. Answered while lingering too, so a
+            // retransmitted query still gets a reply. IDLE: discard.
+            if (S.st == IDLE) break;
+            if (n != sizeof(struct is_blast_over)) break;       // malformed: discard
             struct is_blast_over *q = (struct is_blast_over *)buf;
             uint32_t mst = ntohl(q->mst), mfin = ntohl(q->mfin);
             if (mst < 1 || mst > mfin || mfin > S.total_recs) break;
@@ -237,8 +260,8 @@ int main(int argc, char **argv) {
             break;
         }
         case PKT_DISCONNECT: {
-            if (S.st == IDLE) break;
-            if (S.st == ACTIVE) {
+            if (S.st == IDLE) break;                            // IDLE: discard
+            if (S.st == ACTIVE) {                               // ACTIVE: flush, close, rename -> LINGER
                 writer_finish();                             // flush B' to disk
                 if (S.fd >= 0) { close(S.fd); S.fd = -1; }   // keep got[] for the linger period
                 printf("DISCONNECT: %u/%u records, %ld data packets received, %ld duplicate records, "
@@ -253,8 +276,12 @@ int main(int argc, char **argv) {
             g_sendto(sock, &ackp, sizeof ackp, 0, (struct sockaddr *)&from, flen);
             break;
         }
+        case PKT_FILE_HDR_ACK:
+        case PKT_REC_MISS:
+        case PKT_DISCONNECT_ACK:
+            break;                                              // only a receiver sends these: discard
         default:
-            printf("ignoring packet type %d\n", buf[0]);
+            printf("ignoring packet type %d\n", buf[0]);       // unknown: discard
         }
     }
 }
