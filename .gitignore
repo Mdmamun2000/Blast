@@ -2,3 +2,5 @@
 sender
 receiver
 *.bin
+experiments/build/
+experiments/stats.json
